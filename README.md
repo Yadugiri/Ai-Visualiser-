@@ -1,4 +1,4 @@
-# AI Visualiser
+# Neural Sketch
 
 Draw a sketch or import an image, describe what you want, and Gemini turns it into a realistic picture.
 
@@ -14,8 +14,8 @@ Drawing works without a key. Generating images and ideas needs one.
 
 ## Change the brand
 
-Edit `brand.ts`. It holds the name, logo, colours and font for the whole page.
-Put your logo in a folder named `public` and set `logo: '/logo.svg'`.
+Edit `brand.ts`. It holds the name, logo letter, colours and font for the whole page.
+The values come from your brand folder (`BRAND.md` and `brand.css`).
 
 ## Which file does what
 
@@ -24,9 +24,16 @@ Put your logo in a folder named `public` and set `logo: '/logo.svg'`.
 | `brand.ts` | Name, logo, colours, font |
 | `index.html` | The buttons and panels on the page |
 | `index.css` | How they look |
-| `index.tsx` | What they do. The Gemini model names are at the top |
+| `index.tsx` | What they do |
+| `api/gemini.ts` | Talks to Gemini on the server and keeps the key secret. The model names are at the top |
 
-## Before you put it online
+## Put it online with Vercel
 
-`npm run build` copies your Gemini key into the page, where any visitor can read it and spend your quota.
-Before you publish, move the Gemini calls to a small server that keeps the key private.
+1. Go to https://vercel.com/new and import this GitHub repository.
+2. Before you press Deploy, open **Environment Variables** and add:
+   - `GEMINI_API_KEY`: your Gemini key
+   - `APP_PASSCODE`: a long passcode of your choice. Visitors need it to use the AI, so strangers cannot spend your Gemini quota. Without it, anyone with the link can.
+3. Press **Deploy**.
+
+Vercel then redeploys by itself after every change to the `main` branch.
+If you change a variable later, redeploy once so that it takes effect.

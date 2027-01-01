@@ -3,11 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
-  GoogleGenAI,
-  Modality,
-  Type,
-} from '@google/genai';
 import JSZip from 'jszip';
 // Icons and font come from npm, so they are part of the build. The page no longer
 // depends on other websites being up.
@@ -15,34 +10,71 @@ import '@fortawesome/fontawesome-free/css/all.min.css';
 import '@fontsource/roboto/400.css';
 import '@fontsource/roboto/500.css';
 import '@fontsource/roboto/700.css';
+import '@fontsource-variable/inter-tight/index.css'; // The brand font
 import './index.css';
 import { applyBrand, brandFileName } from './brand';
 
-// --- AI settings ---
-// Google retires models over time. When one stops working, change its name here.
-// Current list: https://ai.google.dev/gemini-api/docs/deprecations
-const IMAGE_MODEL = 'gemini-3.1-flash-lite-image';
-const TEXT_MODEL = 'gemini-3.5-flash-lite';
+// --- Talking to the server ---
 
-/** Creates the Gemini client, or explains what to do when the key is missing. */
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.API_KEY;
-  if (!apiKey) {
-    throw new Error(
-      'No Gemini API key found. Add GEMINI_API_KEY=your-key to a file named .env.local, then restart the app.',
-    );
+const PASSCODE_KEY = 'app-passcode';
+/** True after one successful AI request. The automatic grammar check waits for this. */
+let isAiReady = false;
+
+/**
+ * Sends a request to api/gemini.ts, which holds the secret Gemini key.
+ * If the server wants a passcode, this asks for it and tries again.
+ */
+async function askServer(body: Record<string, string>): Promise<Response> {
+  let isRetry = false;
+  while (true) {
+    const response = await fetch('/api/gemini', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-App-Passcode': encodeURIComponent(localStorage.getItem(PASSCODE_KEY) ?? ''),
+      },
+      body: JSON.stringify(body),
+    });
+    if (response.ok) {
+      isAiReady = true;
+      return response;
+    }
+    if (response.status === 401) {
+      const passcode = await askForPasscode(isRetry);
+      if (passcode === null) throw new Error('A passcode is needed.');
+      localStorage.setItem(PASSCODE_KEY, passcode);
+      isRetry = true;
+      continue;
+    }
+    const answer = await response.json().catch(() => null);
+    throw new Error(answer?.error || `The server did not answer correctly (${response.status}).`);
   }
-  return new GoogleGenAI({ apiKey });
 }
 
-/** Turns an error into one readable sentence. Gemini sends its errors as JSON text. */
+/** Shows the passcode window. Gives null when the user cancels. */
+function askForPasscode(wasWrong: boolean): Promise<string | null> {
+  const modal = getElement('passcode-modal');
+  const form = getElement<HTMLFormElement>('passcode-form');
+  const input = getElement<HTMLInputElement>('passcode-input');
+  getElement('passcode-error').classList.toggle('hidden', !wasWrong);
+  input.value = '';
+  modal.classList.remove('hidden');
+  input.focus();
+  return new Promise((resolve) => {
+    const finish = (value: string | null) => {
+      modal.classList.add('hidden');
+      resolve(value);
+    };
+    form.onsubmit = (e) => {
+      e.preventDefault(); // Stops the browser from reloading the page
+      finish(input.value);
+    };
+    getElement('passcode-cancel-btn').onclick = () => finish(null);
+  });
+}
+
 function getErrorText(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error);
-  try {
-    return JSON.parse(raw).error.message || raw;
-  } catch {
-    return raw;
-  }
+  return error instanceof Error ? error.message : String(error);
 }
 
 /**
@@ -2878,18 +2910,8 @@ async function generatePromptVariations() {
   promptVariationsPlaceholder.classList.add('hidden');
 
   try {
-    const ai = getAiClient();
-    const response = await ai.models.generateContent({
-      model: TEXT_MODEL,
-      contents: `Generate 5 detailed, creative prompts for an AI image generator based on the core idea: "${coreIdea}". The prompts should be suitable for generating architectural or interior design visualizations. Focus on lighting, materials, style, and mood.`,
-      // Ask for a list of 5 texts. Splitting one text at commas cut each idea into pieces.
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: { type: Type.ARRAY, items: { type: Type.STRING } },
-      },
-    });
-
-    const variations: string[] = JSON.parse(response.text || '[]');
+    const response = await askServer({ action: 'ideas', text: coreIdea });
+    const variations: string[] = (await response.json()).ideas;
     if (variations.length === 0) throw new Error('No ideas came back. Please try again.');
 
     promptVariationsList.innerHTML = ''; // Clear again in case of multiple clicks
@@ -2932,7 +2954,7 @@ async function checkGrammar() {
   if (
     !currentPrompt ||
     isCheckingGrammar ||
-    !process.env.API_KEY ||
+    !isAiReady ||
     currentPrompt === lastSuccessfulPrompt
   ) {
     grammarSuggestionContainer.classList.add('hidden');
@@ -2942,12 +2964,8 @@ async function checkGrammar() {
   isCheckingGrammar = true;
 
   try {
-    const ai = getAiClient();
-    const response = await ai.models.generateContent({
-      model: TEXT_MODEL,
-      contents: `Correct the grammar of the following text, keeping the meaning the same. Only return the corrected text, with no extra explanation or quotation marks: "${currentPrompt}"`,
-    });
-    const correctedPrompt = (response.text || '').trim();
+    const response = await askServer({ action: 'grammar', text: currentPrompt });
+    const correctedPrompt: string = (await response.json()).text;
     // The user kept typing while we waited, so this answer is out of date
     if (promptInput.value.trim() !== currentPrompt) return;
 
@@ -3040,6 +3058,27 @@ function blobToBase64(blob: Blob): Promise<string> {
     reader.onerror = reject;
     reader.readAsDataURL(blob);
   });
+}
+
+/**
+ * Makes a smaller copy of the sketch for sending.
+ * WHY: Vercel refuses requests over 4.5 MB. JPEG at 2048 pixels stays below that.
+ */
+async function shrinkForUpload(blob: Blob): Promise<Blob> {
+  const MAX_SIDE = 2048;
+  const bitmap = await createImageBitmap(blob);
+  const fit = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(bitmap.width * fit);
+  canvas.height = Math.round(bitmap.height * fit);
+  canvas.getContext('2d')!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  return new Promise((resolve, reject) =>
+    canvas.toBlob(
+      (small) => (small ? resolve(small) : reject(new Error('The sketch could not be prepared.'))),
+      'image/jpeg',
+      0.9,
+    ),
+  );
 }
 
 /**
@@ -3234,57 +3273,35 @@ async function generateImage() {
 
   try {
     const compositeBlob = await createCompositeImageBlob();
-    const base64Image = await blobToBase64(compositeBlob);
-
-    const ai = getAiClient();
-    const response = await ai.models.generateContent({
-      model: IMAGE_MODEL,
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              data: base64Image,
-              mimeType: 'image/png',
-            },
-          },
-          { text: prompt },
-        ],
-      },
-      config: {
-        responseModalities: [Modality.IMAGE],
-      },
+    const response = await askServer({
+      action: 'image',
+      prompt,
+      image: await blobToBase64(await shrinkForUpload(compositeBlob)),
     });
+    const resultBlob = await response.blob();
+    const imageUrl = `data:${resultBlob.type};base64,${await blobToBase64(resultBlob)}`;
 
-    // The answer can start with text, so look for the image instead of taking the first part
-    const parts = response.candidates?.[0]?.content?.parts ?? [];
-    const image = parts.find((part) => part.inlineData?.data)?.inlineData;
-    if (image) {
-      const imageUrl = `data:${image.mimeType || 'image/png'};base64,${image.data}`;
+    originalImageUrl = imageUrl;
+    imageUrlWithPrompt = await addTextToImage(imageUrl, prompt);
+    isPromptVisible = true;
+    
+    const beforeUrl = URL.createObjectURL(compositeBlob);
+    lastCompositeImageUrl = beforeUrl;
 
-      originalImageUrl = imageUrl;
-      imageUrlWithPrompt = await addTextToImage(imageUrl, prompt);
-      isPromptVisible = true;
-      
-      const beforeUrl = URL.createObjectURL(compositeBlob);
-      lastCompositeImageUrl = beforeUrl;
+    setupComparisonSlider(beforeUrl, imageUrlWithPrompt);
+    lastSuccessfulPrompt = prompt;
+    promptDisplayContainer.classList.remove('hidden');
+    promptDisplayText.textContent = prompt;
 
-      setupComparisonSlider(beforeUrl, imageUrlWithPrompt);
-      lastSuccessfulPrompt = prompt;
-      promptDisplayContainer.classList.remove('hidden');
-      promptDisplayText.textContent = prompt;
+    downloadSketchBtn.classList.remove('hidden');
+    downloadImageBtn.classList.remove('hidden');
+    togglePromptBtn.classList.remove('hidden');
+    
+    togglePromptBtn.innerHTML = `<i class="fa-solid fa-eye-slash"></i>`;
+    togglePromptBtn.title = 'Hide prompt on image';
 
-      downloadSketchBtn.classList.remove('hidden');
-      downloadImageBtn.classList.remove('hidden');
-      togglePromptBtn.classList.remove('hidden');
-      
-      togglePromptBtn.innerHTML = `<i class="fa-solid fa-eye-slash"></i>`;
-      togglePromptBtn.title = 'Hide prompt on image';
-
-      // Add to history
-      addImageToHistory(imageUrlWithPrompt, originalImageUrl, prompt);
-    } else {
-      throw new Error('Gemini sent no image back. Try describing it differently.');
-    }
+    // Add to history
+    addImageToHistory(imageUrlWithPrompt, originalImageUrl, prompt);
   } catch (error: unknown) {
     console.error('Error generating image:', error);
     setError(`The image could not be generated. ${getErrorText(error)}`);
@@ -4035,6 +4052,8 @@ function init() {
       if (e.key === 'Escape') {
         if (!confirmModal.classList.contains('hidden')) confirmNoBtn.click();
         if (!cameraModal.classList.contains('hidden')) closeCamera();
+        const passcodeModal = getElement('passcode-modal');
+        if (!passcodeModal.classList.contains('hidden')) getElement('passcode-cancel-btn').click();
       }
       // While a dialog is open, shortcuts must not change the drawing behind it
       if (document.querySelector('.modal-overlay:not(.hidden)')) return;

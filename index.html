@@ -3,16 +3,16 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>AI Visualiser</title>
+    <title>Neural Sketch</title>
   </head>
   <body>
     <div class="app-container">
       <div id="sidebar-backdrop"></div>
-      <!-- Header: brand, main tabs and file actions. Name and logo come from brand.ts -->
+      <!-- Header: brand, main tabs and file actions. Name and logo letters come from brand.ts -->
       <header id="app-header">
         <div class="brand">
-          <img id="brand-logo" class="hidden" alt="" />
-          <h1 id="brand-name">AI Visualiser</h1>
+          <span id="brand-mark" aria-hidden="true">N</span>
+          <h1 id="brand-name">Neural Sketch</h1>
         </div>
         <div class="tab-buttons">
           <button id="sketch-tab-btn" class="tab-btn active" title="Draw and edit your sketch">
@@ -431,7 +431,7 @@
                     </div>
                     <div id="loader" class="hidden">
                       <div class="spinner"></div>
-                      <p>Generating image...</p>
+                      <p>Drawing your image...</p>
                     </div>
                     <img
                       id="after-image"
@@ -543,7 +543,7 @@
             <textarea
               id="prompt-input"
               rows="1"
-              placeholder="e.g., A modern floor lamp, photorealistic..."
+              placeholder="Describe the image you want"
               aria-label="Prompt for image generation"
             ></textarea>
             <div id="grammar-suggestion-container" class="hidden">
@@ -625,6 +625,20 @@
           <button id="confirm-yes-btn" class="btn-primary"></button>
         </div>
       </div>
+    </div>
+
+    <!-- Passcode, only shown when the server asks for one -->
+    <div id="passcode-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="passcode-title">
+      <form id="passcode-form" class="modal-content">
+        <h3 id="passcode-title">Enter the passcode</h3>
+        <label for="passcode-input">The AI features on this page are protected.</label>
+        <input id="passcode-input" type="password" autocomplete="current-password" required />
+        <p id="passcode-error" class="hidden">That passcode is not correct.</p>
+        <div class="modal-actions">
+          <button type="button" id="passcode-cancel-btn">Cancel</button>
+          <button type="submit" class="btn-primary">Continue</button>
+        </div>
+      </form>
     </div>
 
     <!-- Short messages -->
