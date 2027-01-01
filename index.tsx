@@ -6,10 +6,44 @@
 import {
   GoogleGenAI,
   Modality,
-  GenerateContentResponse,
   Type,
 } from '@google/genai';
-import JSZip from 'https://cdn.skypack.dev/jszip';
+import JSZip from 'jszip';
+// Icons and font come from npm, so they are part of the build. The page no longer
+// depends on other websites being up.
+import '@fortawesome/fontawesome-free/css/all.min.css';
+import '@fontsource/roboto/400.css';
+import '@fontsource/roboto/500.css';
+import '@fontsource/roboto/700.css';
+import './index.css';
+import { applyBrand, brandFileName } from './brand';
+
+// --- AI settings ---
+// Google retires models over time. When one stops working, change its name here.
+// Current list: https://ai.google.dev/gemini-api/docs/deprecations
+const IMAGE_MODEL = 'gemini-3.1-flash-lite-image';
+const TEXT_MODEL = 'gemini-3.5-flash-lite';
+
+/** Creates the Gemini client, or explains what to do when the key is missing. */
+function getAiClient(): GoogleGenAI {
+  const apiKey = process.env.API_KEY;
+  if (!apiKey) {
+    throw new Error(
+      'No Gemini API key found. Add GEMINI_API_KEY=your-key to a file named .env.local, then restart the app.',
+    );
+  }
+  return new GoogleGenAI({ apiKey });
+}
+
+/** Turns an error into one readable sentence. Gemini sends its errors as JSON text. */
+function getErrorText(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  try {
+    return JSON.parse(raw).error.message || raw;
+  } catch {
+    return raw;
+  }
+}
 
 /**
  * A helper function to safely get a DOM element by its ID.
@@ -185,10 +219,27 @@ let layersList: HTMLUListElement;
 let addLayerBtn: HTMLButtonElement;
 let deleteLayerBtn: HTMLButtonElement;
 let layersToggleBtn: HTMLButtonElement;
+// Messages
+let toast: HTMLDivElement;
+let outputPlaceholder: HTMLDivElement;
+let confirmModal: HTMLDivElement;
+let confirmYesBtn: HTMLButtonElement;
+let confirmNoBtn: HTMLButtonElement;
 // On-canvas text editor
 let textEditor: HTMLTextAreaElement | null = null;
 
 // --- State Variables ---
+// The document is the drawing itself. The view is the window we look at it through.
+// WHY they are separate: resizing the window or opening a panel changes only the
+// view, so it can no longer cut off or stretch the drawing.
+let docWidth = 0;
+let docHeight = 0;
+/** True until the user zooms or pans. While true, a resize re-fits the drawing. */
+let isViewFitted = true;
+let lastDrawingTool: 'sketch' | 'line' | 'french-curve' = 'sketch';
+let lastShapeTool: 'rectangle' | 'circle' = 'rectangle';
+let editingShapeId: number | null = null;
+let isGenerating = false;
 let isSliderDragging = false; // For comparison slider
 let ctx: CanvasRenderingContext2D | null = null;
 let perspectiveCtx: CanvasRenderingContext2D | null = null;
@@ -307,6 +358,7 @@ type Shape = {
   points: Point[];
   strokeColor: string;
   strokeWidth: number;
+  lineStyle?: 'solid' | 'hidden';
   isFilled: boolean;
   fillType: 'solid' | 'linear' | 'radial' | 'pattern';
   fillColor: string;
@@ -328,7 +380,7 @@ let nextShapeId = 0;
 let hoveredHandle: string | null = null;
 let draggedHandle: string | null = null;
 let isDraggingShape = false;
-let isCtrlDown = false; // Reserved for future use (e.g., skewing)
+let isCtrlDown = false; // Held while dragging a rectangle corner to skew it
 let dragStartPoint: Point | null = null;
 let originalShapeState: Shape | null = null; // For resizing logic
 let clipboard: Shape | null = null;
@@ -503,6 +555,9 @@ function startPerspectiveSetup(type: '1-point' | '2-point') {
     type,
     step: 'set-horizon',
   };
+  showPerspectiveGuides = true; // Otherwise new guides could be invisible
+  toggleGuidesBtn.classList.add('active');
+  perspectiveToolOptions.classList.add('hidden');
   updatePerspectiveMessage();
 }
 
@@ -716,7 +771,7 @@ function getCoords(e: MouseEvent | TouchEvent): Point {
 
 // --- Image History ---
 
-/** Renders the list of saved prompts into the side panel. */
+/** Renders the generated images into the history panel. */
 function renderImageHistory() {
   if (!historyList || !noHistoryMessage) return;
   historyList.innerHTML = '';
@@ -727,12 +782,15 @@ function renderImageHistory() {
     li.className = 'history-item';
     li.dataset.index = String(index);
     li.innerHTML = `
-      <img src="${entry.dataUrl}" alt="Generated image ${index + 1}">
+      <img alt="Generated image ${index + 1}">
       <div class="history-item-overlay">
-        <p>${entry.prompt}</p>
-        <button class="btn-secondary reuse-history-btn"><i class="fa-solid fa-arrow-up-from-bracket"></i> Reuse</button>
+        <p></p>
+        <button class="btn-secondary reuse-history-btn" title="Reuse this prompt"><i class="fa-solid fa-repeat"></i> Reuse</button>
       </div>
     `;
+    // The prompt is added as plain text, so a "<" typed in it cannot break the page.
+    li.querySelector('img')!.src = entry.dataUrl;
+    li.querySelector('p')!.textContent = entry.prompt;
     historyList.appendChild(li);
   });
 }
@@ -750,21 +808,30 @@ function cancelShapeDrawing() {
 
 /** Resets zoom and pan to the default state. */
 function handleResetView() {
-  scale = 1;
-  offsetX = 0;
-  offsetY = 0;
-  if (currentTool === 'eraser') {
-    updateEraserCursor();
-  }
+  isViewFitted = true;
+  fitView();
+  updateEraserCursor();
   redrawAll();
+}
+
+/** Centres the whole drawing in the view, shrinking it only if it does not fit. */
+function fitView() {
+  if (!docWidth || !docHeight) return;
+  scale = Math.min(1, beforeCanvas.width / docWidth, beforeCanvas.height / docHeight);
+  offsetX = (beforeCanvas.width - docWidth * scale) / 2;
+  offsetY = (beforeCanvas.height - docHeight * scale) / 2;
 }
 
 // --- Saved Prompts ---
 
 /** Loads saved prompts from localStorage. */
 function loadPromptsFromStorage() {
-  const storedPrompts = localStorage.getItem(SAVED_PROMPTS_KEY);
-  savedPrompts = storedPrompts ? JSON.parse(storedPrompts) : [];
+  try {
+    const stored = JSON.parse(localStorage.getItem(SAVED_PROMPTS_KEY) || '[]');
+    savedPrompts = Array.isArray(stored) ? stored : [];
+  } catch {
+    savedPrompts = []; // Damaged data must not stop the whole app from opening
+  }
 }
 
 /** Saves the current prompts array to localStorage. */
@@ -801,18 +868,24 @@ function renderSavedPrompts() {
 /** Handles the click event to save the current prompt. */
 function handleSaveCurrentPrompt() {
   const textToSave = promptInput.value.trim();
-  if (textToSave && !savedPrompts.includes(textToSave)) {
-    savedPrompts.unshift(textToSave); // Add to the top of the list
-    savePromptsToStorage();
-    renderSavedPrompts();
+  if (!textToSave) {
+    showToast('Write a prompt first, then save it.');
+    return;
   }
+  if (savedPrompts.includes(textToSave)) {
+    showToast('This prompt is already saved.');
+    return;
+  }
+  savedPrompts.unshift(textToSave); // Add to the top of the list
+  savePromptsToStorage();
+  renderSavedPrompts();
+  showToast('Prompt saved.');
 }
 
 /** Handles the click event to download all saved prompts as a text file. */
 function handleDownloadPrompts() {
   if (savedPrompts.length === 0) {
-    // Optionally, show a small message or just do nothing.
-    console.log('No prompts to download.');
+    showToast('There are no saved prompts to download.');
     return;
   }
 
@@ -871,6 +944,7 @@ function saveHistoryState() {
   historyIndex = historyStack.length - 1;
 
   updateUndoRedoButtons();
+  updateLayerThumbnails();
 }
 
 
@@ -913,6 +987,7 @@ function restoreHistoryState() {
         const state = layerStateMap.get(layer.id)!;
         layer.name = state.name;
         layer.isVisible = state.isVisible;
+        layer.ctx.clearRect(0, 0, layer.canvas.width, layer.canvas.height);
         layer.ctx.putImageData(state.imageData, 0, 0);
     });
 
@@ -935,34 +1010,21 @@ function restoreHistoryState() {
 
     shapes = JSON.parse(JSON.stringify(stateToRestore.shapes));
     activeLayerId = stateToRestore.activeLayerId;
+    // The selected shape may not exist in the restored state
+    if (!shapes.some((s) => s.id === selectedShapeId)) selectedShapeId = null;
+    updateToolOptions();
 
     renderLayersPanel();
     redrawAll();
 }
 
 /**
- * Commits all interactive shapes to their respective layer canvases.
+ * Turns the shapes on one layer into plain pixels.
+ * WHY: the eraser removes pixels, and shapes are not pixels until this runs.
  */
-function commitAllShapes() {
-  if (shapes.length === 0) return;
-  
-  const shapesToCommit = [...shapes];
-  shapes = [];
-  selectedShapeId = null;
-  updateShapeContextToolsVisibility();
-  updateToolOptions();
-
-  shapesToCommit.forEach(shape => {
-    const layer = layers.find(l => l.id === shape.layerId);
-    if (layer) {
-      drawShape(layer.ctx, shape);
-    }
-  });
-
-  if (shapesToCommit.length > 0) {
-    saveHistoryState();
-  }
-  redrawAll();
+function flattenShapes(layer: Layer) {
+  shapes.filter((s) => s.layerId === layer.id).forEach((s) => drawShape(layer.ctx, s));
+  shapes = shapes.filter((s) => s.layerId !== layer.id);
 }
 
 /**
@@ -1075,41 +1137,68 @@ function handleClearSketch() {
 }
 
 
+/** True when there is something on the canvas that the user could lose. */
+function hasWork(): boolean {
+  return (
+    historyIndex > 0 ||
+    shapes.length > 0 ||
+    !backgroundImageDisplay.classList.contains('hidden')
+  );
+}
+
 /**
- * Clears the entire canvas including background image, sketches, and masks.
+ * Starts a fresh sketch with one empty layer. Generated images are kept.
+ * @param width Drawing width. Defaults to the size of the visible area.
+ * @param height Drawing height. Defaults to the size of the visible area.
  */
-function handleClearAll() {
-  // Clear background image
-  backgroundImageDisplay.src = '';
+function resetSketch(
+  width = beforeCanvas.width,
+  height = beforeCanvas.height,
+) {
+  hideTextEditor();
+  backgroundImageDisplay.removeAttribute('src');
   backgroundImageDisplay.classList.add('hidden');
   beforeImagePlaceholder.classList.remove('hidden');
 
-  // Clear layers and history
+  // Empty everything BEFORE saving the first undo step. Otherwise undo would
+  // bring back shapes from the sketch that was just cleared.
   layers = [];
-  historyStack = [];
-  historyIndex = -1;
-  addNewLayer('Layer 1'); // Create a new default layer
-  saveHistoryState(); 
-
-  // Clear interactive shapes
   shapes = [];
   selectedShapeId = null;
-  updateShapeContextToolsVisibility();
+  historyStack = [];
+  historyIndex = -1;
+  docWidth = 0;
+  docHeight = 0;
+  setDocumentSize(width, height);
+  addNewLayer('Layer 1');
+  saveHistoryState();
+
   updateToolOptions();
   cancelShapeDrawing();
-
-  // Clear perspective
   clearPerspective();
+  handleResetView();
+}
 
-  handleResetView(); // Reset zoom and pan
+/** Clears the sketch and every generated image, after asking. */
+async function handleClearAll() {
+  if (hasWork() || imageHistory.length > 0) {
+    const ok = await askToConfirm(
+      'Clear everything?',
+      'This removes the sketch and all generated images. It cannot be undone.',
+      'Clear all',
+    );
+    if (!ok) return;
+  }
 
-  // Clear image history
+  resetSketch();
+
   imageHistory = [];
   renderImageHistory();
 
-  // Reset UI
-  afterImage.src = '';
   removeComparisonSlider();
+  afterImage.removeAttribute('src');
+  errorMessage.classList.add('hidden');
+  outputPlaceholder.classList.remove('hidden');
   downloadSketchBtn.classList.add('hidden');
   downloadImageBtn.classList.add('hidden');
   togglePromptBtn.classList.add('hidden');
@@ -1118,9 +1207,34 @@ function handleClearAll() {
   originalImageUrl = null;
   imageUrlWithPrompt = null;
   lastCompositeImageUrl = null;
-  
-  redrawAll();
-  renderLayersPanel();
+}
+
+// --- Messages ---
+
+let toastTimeout: number;
+/** Shows a short message at the bottom of the screen, visible from any tab. */
+function showToast(message: string) {
+  toast.textContent = message;
+  toast.classList.remove('hidden');
+  clearTimeout(toastTimeout);
+  toastTimeout = window.setTimeout(() => toast.classList.add('hidden'), 5000);
+}
+
+/** Asks a yes/no question. The promise gives true for yes and false for no. */
+function askToConfirm(title: string, text: string, yesLabel: string): Promise<boolean> {
+  getElement('confirm-title').textContent = title;
+  getElement('confirm-text').textContent = text;
+  confirmYesBtn.textContent = yesLabel;
+  confirmModal.classList.remove('hidden');
+  confirmNoBtn.focus();
+  return new Promise((resolve) => {
+    const answer = (value: boolean) => {
+      confirmModal.classList.add('hidden');
+      resolve(value);
+    };
+    confirmYesBtn.onclick = () => answer(true);
+    confirmNoBtn.onclick = () => answer(false);
+  });
 }
 
 
@@ -1131,8 +1245,10 @@ function handleClearAll() {
 function setLoading(isLoading: boolean) {
   loader.classList.toggle('hidden', !isLoading);
   generateBtn.disabled = isLoading;
+  isGenerating = isLoading;
   if (isLoading) {
-    afterImage.classList.add('hidden');
+    outputPlaceholder.classList.add('hidden');
+    removeComparisonSlider(); // The old result would cover the loading message
     // Always hide download buttons during load
     downloadSketchBtn.classList.add('hidden');
     downloadImageBtn.classList.add('hidden');
@@ -1159,11 +1275,12 @@ function setError(message: string) {
   setLoading(false);
   errorMessage.textContent = message;
   errorMessage.classList.remove('hidden');
+  outputPlaceholder.classList.add('hidden');
   outputContainer.classList.add('error');
   promptDisplayContainer.classList.add('hidden');
   lastSuccessfulPrompt = null;
   removeComparisonSlider();
-  afterImage.src = ''; // Explicitly clear src on error
+  afterImage.removeAttribute('src');
   downloadSketchBtn.classList.add('hidden');
   downloadImageBtn.classList.add('hidden');
   togglePromptBtn.classList.add('hidden');
@@ -1239,13 +1356,14 @@ function setupComparisonSlider(beforeSrc: string, afterSrc: string) {
  */
 function drawShape(context: CanvasRenderingContext2D, shape: Shape) {
   // Don't draw the text shape if it's currently being edited
-  if (textEditor && selectedShapeId === shape.id) {
+  if (textEditor && editingShapeId === shape.id) {
     return;
   }
   
   context.save();
   context.strokeStyle = shape.strokeColor;
   context.lineWidth = shape.strokeWidth;
+  context.setLineDash(shape.lineStyle === 'hidden' ? [10, 10] : []);
 
   if (shape.type === 'rectangle') {
     const [p1, p2, p3, p4] = shape.points;
@@ -1307,9 +1425,7 @@ function drawShape(context: CanvasRenderingContext2D, shape: Shape) {
     const originalGradientColor2 = gradientColor2;
 
     fillType = shape.fillType;
-    if (shape.patternName) {
-      selectedPatternImage = patternImages[shape.patternName];
-    }
+    selectedPatternImage = shape.patternName ? patternImages[shape.patternName] ?? null : null;
     fillColorPicker.value = shape.fillColor;
     gradientColor1 = shape.gradientColor1;
     gradientColor2 = shape.gradientColor2;
@@ -1389,6 +1505,11 @@ function redrawAll() {
   ctx.clearRect(0, 0, beforeCanvas.width, beforeCanvas.height);
   ctx.restore();
   
+  // Keep the imported image lined up with the drawing when zooming and panning
+  backgroundImageDisplay.style.width = `${docWidth}px`;
+  backgroundImageDisplay.style.height = `${docHeight}px`;
+  backgroundImageDisplay.style.transform = `translate(${offsetX}px, ${offsetY}px) scale(${scale})`;
+
   // Draw the grid and guides on their separate canvases
   drawGrid();
   drawPerspectiveGuides();
@@ -1403,13 +1524,14 @@ function redrawAll() {
   ctx.strokeStyle = 'rgba(0, 0, 0, 0.2)';
   ctx.lineWidth = 1 / scale;
   ctx.setLineDash([5 / scale, 5 / scale]);
-  ctx.strokeRect(0, 0, beforeCanvas.width, beforeCanvas.height);
+  ctx.strokeRect(0, 0, docWidth, docHeight);
   ctx.restore();
 
 
   // 4. Redraw content from layers
-  // Iterate from bottom to top
-  for (const layer of layers) {
+  // The list runs from top to bottom, like the Layers panel. Paint it in reverse,
+  // so the top layer is painted last and ends up in front.
+  for (const layer of [...layers].reverse()) {
     if (layer.isVisible) {
       // a) Draw the layer's committed raster content
       ctx.drawImage(layer.canvas, 0, 0);
@@ -1594,6 +1716,8 @@ function updateToolOptions() {
   shapeContextTools.classList.add('hidden');
 
   const shapeType = selectedShape?.type;
+  // Text cannot be flipped, so do not offer it
+  [flipHorizontalBtn, flipVerticalBtn].forEach((b) => b.classList.toggle('hidden', shapeType === 'text'));
   const toolOrShapeType = shapeType ?? currentTool;
 
   // Show the relevant panel
@@ -1602,7 +1726,10 @@ function updateToolOptions() {
   } else if (['line', 'rectangle', 'french-curve', 'circle'].includes(toolOrShapeType)) {
     brushOptions.classList.remove('hidden'); // For the stroke
     lineStyleOptions.classList.remove('hidden'); // Show line style for shapes
-    fillOptions.classList.remove('hidden');
+    if (toolOrShapeType !== 'line') fillOptions.classList.remove('hidden'); // A line has no inside to fill
+    const currentLineStyle = selectedShape ? selectedShape.lineStyle : lineStyle;
+    solidLineBtn.classList.toggle('active', currentLineStyle !== 'hidden');
+    hiddenLineBtn.classList.toggle('active', currentLineStyle === 'hidden');
     if (tool === 'select') shapeContextTools.classList.remove('hidden');
 
     // Determine current fill state and type
@@ -1640,7 +1767,6 @@ function updateToolOptions() {
       gradientColor2Picker.value = selectedShape.gradientColor2;
       gradientColor2Preview.style.setProperty('--gradient-color-2', selectedShape.gradientColor2);
     } else {
-      fillColorPicker.value = fillColorPicker.value;
       fillColorPreview.style.setProperty('--fill-color', fillColorPicker.value);
       gradientColor1Picker.value = gradientColor1;
       gradientColor1Preview.style.setProperty('--gradient-color-1', gradientColor1);
@@ -1692,7 +1818,8 @@ function selectTool(
   }
 
   currentTool = toolName;
-  isDrawingShape = ['rectangle', 'french-curve', 'circle'].includes(toolName);
+  if (toolName === 'sketch' || toolName === 'line' || toolName === 'french-curve') lastDrawingTool = toolName;
+  if (toolName === 'rectangle' || toolName === 'circle') lastShapeTool = toolName;
 
   // Update UI for tool buttons
   const allToolButtons = document.querySelectorAll('#left-toolbar .tool-btn');
@@ -1720,8 +1847,10 @@ function selectTool(
       activeShapeToolBtn.classList.add('active');
   } else {
     // Eraser, Rectangle, Circle, Text, Select, Pan, Zoom
-    const buttonId = `${toolName}-tool-btn`
-    toolButton = document.getElementById(buttonId)
+    toolButton =
+      toolName === 'eraser'
+        ? eraserBtn
+        : document.getElementById(`${toolName}-tool-btn`);
   }
   toolButton?.classList.add('active');
 
@@ -1890,13 +2019,19 @@ function isPointInShape(point: Point, shape: Shape): boolean {
  */
 function startDrawing(e: MouseEvent | TouchEvent) {
   e.preventDefault();
+  const isMiddleButton = e instanceof MouseEvent && e.button === 1;
+  if (e instanceof MouseEvent && e.button === 2) return; // Right click must not draw
   hideTextEditor();
+  // preventDefault() above also stops the browser from leaving a text box,
+  // so leave it here. Otherwise keyboard shortcuts would keep typing there.
+  (document.activeElement as HTMLElement | null)?.blur();
 
   const rawPos = getCoords(e);
   let pos = getSnappedCoords(rawPos);
 
-  if (isSpacebarDown || currentTool === 'pan') {
+  if (isSpacebarDown || isMiddleButton || currentTool === 'pan') {
     isPanning = true;
+    isViewFitted = false;
     panStart = rawPos; // Use raw position for panning
     beforeImageContainer.classList.add('panning');
     beforeCanvas.style.cursor = 'grabbing';
@@ -1980,8 +2115,10 @@ function startDrawing(e: MouseEvent | TouchEvent) {
   }
 
   
-  // No drawing if there's no active layer
-  if (!activeLayer) return;
+  if (!activeLayer.isVisible) {
+    showToast('This layer is hidden. Show it or choose another layer to draw.');
+    return;
+  }
 
   // 4. Proceed with the current tool to draw a new element
   beforeImagePlaceholder.classList.add('hidden');
@@ -1995,22 +2132,69 @@ function startDrawing(e: MouseEvent | TouchEvent) {
 
   isDrawing = true;
   
+  // A layer is stored in drawing coordinates. Zoom and pan are applied only when
+  // the layer is shown, so they must NOT be applied here as well. Doing both is
+  // what used to put strokes in the wrong place after zooming.
   const drawCtx = activeLayer.ctx;
-  drawCtx.save();
-  drawCtx.translate(offsetX, offsetY);
-  drawCtx.scale(scale, scale);
 
   if (currentTool === 'sketch' || currentTool === 'eraser') {
+    if (currentTool === 'eraser') flattenShapes(activeLayer);
+    // Freehand follows the pointer exactly. Snapping it to the grid made it jagged.
+    lastPoint = rawPos;
+    lastMidPoint = rawPos;
+    applyStrokeStyle(drawCtx);
+    // Paint a dot straight away, so a single click also draws
     drawCtx.beginPath();
-    lastPoint = pos;
-    lastMidPoint = pos;
-    drawCtx.moveTo(pos.x, pos.y);
+    drawCtx.arc(rawPos.x, rawPos.y, drawCtx.lineWidth / 2, 0, 2 * Math.PI);
+    drawCtx.fillStyle = colorPicker.value;
+    drawCtx.fill();
+    redrawAll();
   } else if (currentTool === 'line') {
     lineStartPoint = pos;
   } else if (['rectangle', 'french-curve', 'circle'].includes(currentTool)) {
     isDrawingShape = true;
     shapeStartPoint = pos;
   }
+}
+
+/** Sets up a layer for a freehand stroke, or for erasing. */
+function applyStrokeStyle(context: CanvasRenderingContext2D) {
+  context.globalCompositeOperation =
+    currentTool === 'eraser' ? 'destination-out' : 'source-over';
+  context.strokeStyle = colorPicker.value;
+  context.lineWidth = parseFloat(brushSizeSlider.value);
+  context.lineCap = 'round';
+  context.lineJoin = 'round';
+  context.setLineDash([]);
+}
+
+/** Moves one corner of a rectangle or circle and keeps the opposite corner still. */
+function resizeBox(shape: Shape, corner: number, to: Point) {
+  const fixed = originalShapeState!.points[(corner + 2) % 4];
+  let { x, y } = to;
+  if (isShiftDown) {
+    // Shift keeps it square
+    const size = Math.max(Math.abs(x - fixed.x), Math.abs(y - fixed.y));
+    x = fixed.x + size * (Math.sign(x - fixed.x) || 1);
+    y = fixed.y + size * (Math.sign(y - fixed.y) || 1);
+  }
+  const moved = { x, y };
+  // Corners run clockwise from top left. Each neighbour shares one side with the
+  // moved corner and the other side with the fixed corner.
+  const sameRow = { x: fixed.x, y: moved.y };
+  const sameColumn = { x: moved.x, y: fixed.y };
+  const points: Point[] = [];
+  points[corner] = moved;
+  points[(corner + 2) % 4] = { ...fixed };
+  const isTopLeftOrBottomRight = corner % 2 === 0;
+  points[(corner + 1) % 4] = isTopLeftOrBottomRight ? sameRow : sameColumn;
+  points[(corner + 3) % 4] = isTopLeftOrBottomRight ? sameColumn : sameRow;
+  shape.points = points;
+}
+
+/** True when the sides are exactly horizontal and vertical (not skewed). */
+function isStraightBox([a, b, c, d]: Point[]): boolean {
+  return a.y === b.y && b.x === c.x && c.y === d.y && d.x === a.x;
 }
 
 /**
@@ -2035,6 +2219,7 @@ function draw(e: MouseEvent | TouchEvent) {
   
   if (currentTool === 'eraser') {
     newCursor = 'none';
+    eraserCursorPreview.classList.remove('hidden');
     eraserCursorPreview.style.left = `${viewX}px`;
     eraserCursorPreview.style.top = `${viewY}px`;
   } else if (currentTool === 'text') {
@@ -2134,7 +2319,16 @@ function draw(e: MouseEvent | TouchEvent) {
       }
       const pointIndex = handleMap[draggedHandle];
       if (pointIndex !== undefined) {
-        shape.points[pointIndex] = pos;
+        const isBox = shape.type === 'rectangle' || shape.type === 'circle';
+        // Hold Ctrl on a rectangle to drag one corner freely (skew)
+        const isSkewing =
+          shape.type === 'rectangle' &&
+          (isCtrlDown || !isStraightBox(originalShapeState.points));
+        if (isBox && !isSkewing) {
+          resizeBox(shape, pointIndex, pos);
+        } else {
+          shape.points[pointIndex] = pos;
+        }
       }
       redrawAll();
     }
@@ -2153,23 +2347,18 @@ function draw(e: MouseEvent | TouchEvent) {
   } else if (currentTool === 'sketch' || currentTool === 'eraser') {
     if (!lastPoint || !lastMidPoint) return;
 
-    drawCtx.globalCompositeOperation =
-      currentTool === 'eraser' ? 'destination-out' : 'source-over';
-    drawCtx.strokeStyle = colorPicker.value;
-    drawCtx.lineWidth = parseFloat(brushSizeSlider.value);
-    drawCtx.lineCap = 'round';
-    drawCtx.lineJoin = 'round';
+    applyStrokeStyle(drawCtx);
 
     const midPoint = {
-      x: (lastPoint.x + pos.x) / 2,
-      y: (lastPoint.y + pos.y) / 2,
+      x: (lastPoint.x + rawPos.x) / 2,
+      y: (lastPoint.y + rawPos.y) / 2,
     };
     drawCtx.beginPath();
     drawCtx.moveTo(lastMidPoint.x, lastMidPoint.y);
     drawCurve(drawCtx, lastMidPoint, lastPoint, midPoint);
     drawCtx.stroke();
 
-    lastPoint = pos;
+    lastPoint = rawPos;
     lastMidPoint = midPoint;
     redrawAll(); // Redraw main canvas to show update
   } else if (currentTool === 'line' && lineStartPoint) {
@@ -2246,6 +2435,7 @@ function draw(e: MouseEvent | TouchEvent) {
 
         ctx.strokeStyle = colorPicker.value;
         ctx.lineWidth = parseFloat(brushSizeSlider.value);
+        if (lineStyle === 'hidden') ctx.setLineDash([10, 10]);
 
         ctx.beginPath();
         ctx.moveTo(start.x, start.y);
@@ -2275,10 +2465,6 @@ function draw(e: MouseEvent | TouchEvent) {
  */
 function stopDrawing(e: MouseEvent | TouchEvent) {
   const activeLayer = layers.find(l => l.id === activeLayerId);
-  if (activeLayer) {
-    activeLayer.ctx.restore();
-  }
-  
   if (isPanning) {
     isPanning = false;
     beforeImageContainer.classList.remove('panning');
@@ -2291,8 +2477,8 @@ function stopDrawing(e: MouseEvent | TouchEvent) {
   isDrawing = false;
   
   if (draggedVPIndex !== null) {
-    draggedVPIndex = null;
-    saveHistoryState(); // Save state after moving a VP
+    draggedVPIndex = null; // Guides are not part of the undo history
+    return;
   }
 
   if (draggedHandle || isDraggingShape) {
@@ -2319,6 +2505,7 @@ function stopDrawing(e: MouseEvent | TouchEvent) {
         layerId: activeLayer.id,
         strokeWidth: parseFloat(brushSizeSlider.value),
         strokeColor: colorPicker.value,
+        lineStyle,
         isFilled: isFillEnabled,
         fillType: fillType,
         fillColor: fillColorPicker.value,
@@ -2386,8 +2573,19 @@ function stopDrawing(e: MouseEvent | TouchEvent) {
     isDrawingShape = false;
     redrawAll();
   } else if (currentTool === 'sketch' || currentTool === 'eraser') {
-    drawCtx.closePath();
+    // Curves stop halfway to the latest point, so finish the last half here
+    if (lastPoint && lastMidPoint) {
+      applyStrokeStyle(drawCtx);
+      drawCtx.beginPath();
+      drawCtx.moveTo(lastMidPoint.x, lastMidPoint.y);
+      drawCtx.lineTo(lastPoint.x, lastPoint.y);
+      drawCtx.stroke();
+    }
+    drawCtx.globalCompositeOperation = 'source-over';
+    lastPoint = null;
+    lastMidPoint = null;
     saveHistoryState();
+    redrawAll();
   } else if (currentTool === 'line' && lineStartPoint) {
     if (perspectiveMode !== 'none') {
         pos = getLineSnapToPerspective(lineStartPoint, pos);
@@ -2443,127 +2641,138 @@ function handleFileDrop(event: DragEvent) {
   }
 }
 
+/** Reads a file as text or as a data URL. */
+function readFile(file: File, as: 'text' | 'dataUrl'): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(new Error('The file could not be read.'));
+    if (as === 'text') reader.readAsText(file);
+    else reader.readAsDataURL(file);
+  });
+}
+
+/** Loads an image and waits until it is ready to draw. */
+function loadImage(src: unknown): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    // Session files should only hold embedded images, never links to other websites
+    if (typeof src !== 'string' || !src.startsWith('data:image/')) {
+      reject(new Error('The file contains an image that is not valid.'));
+      return;
+    }
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('An image in the file could not be opened.'));
+    img.src = src;
+  });
+}
+
 /**
- * Loads a file (image or JSON session) and updates the canvas/state.
+ * Loads an image or a session file onto the canvas.
  * @param file The file to load.
  */
-function loadFile(file: File) {
-  const reader = new FileReader();
-  if (file.type.startsWith('image/')) {
-    reader.onload = (e) => {
-      handleClearAll();
-      const img = new Image();
-      img.onload = () => {
-        // Resize canvas to match image aspect ratio, fitting within the container
-        const containerRect = beforeImageContainer.getBoundingClientRect();
-        const containerAspectRatio = containerRect.width / containerRect.height;
-        const imageAspectRatio = img.width / img.height;
-
-        let newWidth, newHeight;
-        if (imageAspectRatio > containerAspectRatio) {
-          newWidth = containerRect.width;
-          newHeight = containerRect.width / imageAspectRatio;
-        } else {
-          newHeight = containerRect.height;
-          newWidth = containerRect.height * imageAspectRatio;
-        }
-        
-        resizeAllCanvases(newWidth, newHeight);
-
-        // Use the image as a background
-        backgroundImageDisplay.src = e.target?.result as string;
-        backgroundImageDisplay.classList.remove('hidden');
-        beforeImagePlaceholder.classList.add('hidden');
-        saveHistoryState();
-        redrawAll(); // Redraw with the new size
-      };
-      img.src = e.target?.result as string;
-    };
-    reader.readAsDataURL(file);
-  } else if (file.type === 'application/json') {
-    reader.onload = (e) => {
-      try {
-        const sessionData = JSON.parse(e.target?.result as string);
-        // Add more validation for layer data later
-        if (!sessionData.width || !sessionData.height) {
-          throw new Error('Invalid session file format.');
-        }
-        handleClearAll(); // This creates a default layer
-        
-        resizeAllCanvases(sessionData.width, sessionData.height);
-
-        // Load background image if it exists
-        if (sessionData.background) {
-          backgroundImageDisplay.src = sessionData.background;
-          backgroundImageDisplay.classList.remove('hidden');
-          beforeImagePlaceholder.classList.add('hidden');
-        }
-
-        const layerLoadPromises = (sessionData.layers || []).map((layerData: any) => {
-            return new Promise<{ layer: Layer }>(resolve => {
-                const newLayer = createLayer(layerData.name, layerData.id);
-                newLayer.isVisible = layerData.isVisible;
-                const img = new Image();
-                img.onload = () => {
-                    newLayer.ctx.drawImage(img, 0, 0);
-                    resolve({ layer: newLayer });
-                };
-                img.src = layerData.dataURL;
-            });
-        });
-
-        userPatterns = {};
-        const patternLoadPromises: Promise<void>[] = [];
-        if (sessionData.userPatterns) {
-            for (const key in sessionData.userPatterns) {
-                const dataURL = sessionData.userPatterns[key];
-                userPatterns[key] = dataURL;
-        
-                const promise = new Promise<void>(resolve => {
-                    const img = new Image();
-                    img.onload = () => {
-                        patternImages[key] = img;
-                        resolve();
-                    };
-                    img.src = dataURL;
-                });
-                patternLoadPromises.push(promise);
-            }
-        }
-
-        Promise.all([...layerLoadPromises, ...patternLoadPromises]).then((resolved) => {
-            const loadedLayers = (resolved.filter(r => r && r.layer) as {layer: Layer}[]).map(r => r.layer);
-            
-            loadedLayers.sort((a, b) => {
-                const indexA = sessionData.layers.findIndex((l:any) => l.id === a.id);
-                const indexB = sessionData.layers.findIndex((l:any) => l.id === b.id);
-                return indexA - indexB;
-            });
-            
-            layers = loadedLayers.length > 0 ? loadedLayers : layers;
-            shapes = sessionData.shapes || [];
-            selectLayer(sessionData.activeLayerId || (layers.length > 0 ? layers[0].id : null));
-            saveHistoryState();
-            redrawAll();
-        });
-        
-        // Load prompt
-        if (sessionData.prompt) {
-          promptInput.value = sessionData.prompt;
-        }
-      } catch (err) {
-        console.error('Error loading session:', err);
-        setError(
-          err instanceof Error ? err.message : 'Could not load session file.',
-        );
-      }
-    };
-    reader.readAsText(file);
-  } else {
-    setError('Unsupported file type. Please use an image or a .json session file.');
+async function loadFile(file: File) {
+  importFileInput.value = ''; // So the same file can be chosen again
+  // Some computers do not report a type for .json files, so check the name as well
+  const isSession = file.type === 'application/json' || /\.json$/i.test(file.name);
+  if (!isSession && !file.type.startsWith('image/')) {
+    showToast('This file type is not supported. Use an image or a .json session file.');
+    return;
   }
-  // Reset the input so the same file can be loaded again
-  importFileInput.value = '';
+
+  try {
+    // Open the file completely first. If it is broken, the current sketch stays safe.
+    const open = isSession
+      ? await readSession(JSON.parse(await readFile(file, 'text')))
+      : await readBackgroundImage(await readFile(file, 'dataUrl'));
+
+    if (hasWork()) {
+      const ok = await askToConfirm(
+        'Replace the current sketch?',
+        'Opening this file replaces what is on the canvas. Generated images are kept.',
+        'Replace',
+      );
+      if (!ok) return;
+    }
+    // The canvas has no size while its tab is hidden, so show it before loading
+    sketchTabBtn.click();
+    syncViewSize();
+    open();
+  } catch (err) {
+    console.error('Could not open the file:', err);
+    showToast(
+      err instanceof SyntaxError
+        ? 'This is not a valid session file.'
+        : getErrorText(err),
+    );
+  }
+}
+
+/** Puts an image behind the drawing. */
+function showBackground(src: string) {
+  backgroundImageDisplay.src = src;
+  backgroundImageDisplay.classList.remove('hidden');
+  beforeImagePlaceholder.classList.add('hidden');
+}
+
+/** Opens an image and returns a function that places it on the canvas. */
+async function readBackgroundImage(dataUrl: string): Promise<() => void> {
+  const img = await loadImage(dataUrl);
+  return () => {
+    // Make the drawing the same shape as the image, as large as fits the view
+    const fit = Math.min(
+      beforeCanvas.width / img.naturalWidth,
+      beforeCanvas.height / img.naturalHeight,
+    );
+    resetSketch(img.naturalWidth * fit, img.naturalHeight * fit);
+    showBackground(dataUrl);
+    redrawAll();
+  };
+}
+
+/** Opens a saved session and returns a function that places it on the canvas. */
+async function readSession(data: any): Promise<() => void> {
+  if (!(data?.width > 0) || !(data?.height > 0) || !Array.isArray(data.layers) || !data.layers.length) {
+    throw new Error('This is not a valid session file.');
+  }
+  const background = data.background ? await loadImage(data.background) : null;
+  const layerImages: HTMLImageElement[] = await Promise.all(
+    data.layers.map((l: any) => loadImage(l.dataURL)),
+  );
+  const patterns: Record<string, string> = data.userPatterns || {};
+  const patternEntries = await Promise.all(
+    Object.entries(patterns).map(async ([key, url]) => [key, await loadImage(url)] as const),
+  );
+
+  return () => {
+    resetSketch(data.width, data.height);
+    if (background) showBackground(background.src);
+    beforeImagePlaceholder.classList.add('hidden');
+
+    userPatterns = { ...patterns };
+    patternEntries.forEach(([key, img]) => (patternImages[key] = img));
+
+    layers = data.layers.map((l: any, i: number) => {
+      const layer = createLayer(String(l.name), l.id);
+      layer.isVisible = l.isVisible !== false;
+      layer.ctx.drawImage(layerImages[i], 0, 0);
+      return layer;
+    });
+    shapes = Array.isArray(data.shapes) ? data.shapes : [];
+    // New layers and shapes must not reuse an id that came from the file
+    nextLayerId = Math.max(nextLayerId, ...layers.map((l) => l.id + 1));
+    nextShapeId = Math.max(nextShapeId, ...shapes.map((s) => s.id + 1));
+
+    const savedActive = layers.find((l) => l.id === data.activeLayerId);
+    selectLayer((savedActive ?? layers[0]).id);
+    if (data.prompt) promptInput.value = data.prompt;
+
+    // The opened file is the starting point for undo
+    historyStack = [];
+    historyIndex = -1;
+    saveHistoryState();
+    redrawAll();
+  };
 }
 
 /**
@@ -2571,11 +2780,11 @@ function loadFile(file: File) {
  */
 async function saveSession() {
   if (!beforeCanvas || !ctx) return;
-  commitAllShapes();
+  hideTextEditor(); // Keep text that is still being typed
   try {
     const sessionData = {
-      width: beforeCanvas.width,
-      height: beforeCanvas.height,
+      width: docWidth,
+      height: docHeight,
       background:
         backgroundImageDisplay.src &&
         !backgroundImageDisplay.classList.contains('hidden')
@@ -2597,14 +2806,14 @@ async function saveSession() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `ai-visualiser-session-${Date.now()}.json`;
+    a.download = `${brandFileName}-session-${Date.now()}.json`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
   } catch (err) {
     console.error('Failed to save session:', err);
-    setError('Could not save the session file.');
+    showToast('The session file could not be saved.');
   }
 }
 
@@ -2615,15 +2824,12 @@ async function saveSession() {
  * @param prompt The prompt used to generate the image.
  */
 function addImageToHistory(dataUrl: string, originalUrl: string, prompt: string) {
-  // If history is full, show the modal instead of just adding
-  if (imageHistory.length >= MAX_HISTORY_IMAGES) {
-    saveHistoryModal.classList.remove('hidden');
-    return;
-  }
-
-  // Add new entry to the start of the array
+  // Always keep the new image. When the list is over the limit, ask about the old ones.
   imageHistory.unshift({ dataUrl, originalUrl, prompt });
   renderImageHistory();
+  if (imageHistory.length > MAX_HISTORY_IMAGES) {
+    saveHistoryModal.classList.remove('hidden');
+  }
 }
 
 /**
@@ -2645,12 +2851,12 @@ async function downloadHistory() {
   const content = await zip.generateAsync({ type: 'blob' });
   const link = document.createElement('a');
   link.href = URL.createObjectURL(content);
-  link.download = 'ai_visualiser_history.zip';
+  link.download = `${brandFileName}-images.zip`;
   link.click();
   URL.revokeObjectURL(link.href);
 
-  // Clear history after saving
-  imageHistory = [];
+  // The older images are saved now, so keep only the newest one in the list
+  imageHistory = imageHistory.slice(0, 1);
   renderImageHistory();
 }
 
@@ -2660,27 +2866,31 @@ async function downloadHistory() {
 async function generatePromptVariations() {
   const coreIdea = promptIdeaInput.value.trim();
   if (!coreIdea) {
-    promptVariationsPlaceholder.textContent =
-      'Please enter a core idea first.';
+    promptVariationsList.innerHTML = '';
+    promptVariationsPlaceholder.textContent = 'Please enter a core idea first.';
+    promptVariationsPlaceholder.classList.remove('hidden');
     return;
   }
 
   promptPanelLoader.classList.remove('hidden');
+  generateVariationsBtn.disabled = true;
   promptVariationsList.innerHTML = '';
   promptVariationsPlaceholder.classList.add('hidden');
 
   try {
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY as string });
+    const ai = getAiClient();
     const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: `Generate 5 detailed, creative, comma-separated prompts for an AI image generator based on the core idea: "${coreIdea}". The prompts should be suitable for generating architectural or interior design visualizations. Focus on lighting, materials, style, and mood.`,
+      model: TEXT_MODEL,
+      contents: `Generate 5 detailed, creative prompts for an AI image generator based on the core idea: "${coreIdea}". The prompts should be suitable for generating architectural or interior design visualizations. Focus on lighting, materials, style, and mood.`,
+      // Ask for a list of 5 texts. Splitting one text at commas cut each idea into pieces.
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: { type: Type.ARRAY, items: { type: Type.STRING } },
+      },
     });
 
-    const variationsText = response.text;
-    const variations = variationsText
-      .split(',')
-      .map((p) => p.trim())
-      .filter((p) => p.length > 0);
+    const variations: string[] = JSON.parse(response.text || '[]');
+    if (variations.length === 0) throw new Error('No ideas came back. Please try again.');
 
     promptVariationsList.innerHTML = ''; // Clear again in case of multiple clicks
     variations.forEach((variation) => {
@@ -2706,10 +2916,11 @@ async function generatePromptVariations() {
   } catch (error) {
     console.error('Error generating prompt variations:', error);
     promptVariationsPlaceholder.textContent =
-      'Sorry, there was an error generating ideas.';
+      `Ideas could not be generated. ${getErrorText(error)}`;
     promptVariationsPlaceholder.classList.remove('hidden');
   } finally {
     promptPanelLoader.classList.add('hidden');
+    generateVariationsBtn.disabled = false;
   }
 }
 
@@ -2721,6 +2932,7 @@ async function checkGrammar() {
   if (
     !currentPrompt ||
     isCheckingGrammar ||
+    !process.env.API_KEY ||
     currentPrompt === lastSuccessfulPrompt
   ) {
     grammarSuggestionContainer.classList.add('hidden');
@@ -2730,12 +2942,14 @@ async function checkGrammar() {
   isCheckingGrammar = true;
 
   try {
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY as string });
+    const ai = getAiClient();
     const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: TEXT_MODEL,
       contents: `Correct the grammar of the following text, keeping the meaning the same. Only return the corrected text, with no extra explanation or quotation marks: "${currentPrompt}"`,
     });
-    const correctedPrompt = response.text.trim();
+    const correctedPrompt = (response.text || '').trim();
+    // The user kept typing while we waited, so this answer is out of date
+    if (promptInput.value.trim() !== currentPrompt) return;
 
     if (
       correctedPrompt &&
@@ -2760,7 +2974,7 @@ async function checkGrammar() {
  */
 function createCompositeImageBlob(): Promise<Blob> {
   return new Promise((resolve, reject) => {
-    commitAllShapes();
+    hideTextEditor(); // Keep text that is still being typed
 
     const compositeCanvas = document.createElement('canvas');
     const compositeCtx = compositeCanvas.getContext('2d');
@@ -2768,8 +2982,8 @@ function createCompositeImageBlob(): Promise<Blob> {
       return reject(new Error('Could not create composite canvas context.'));
     }
 
-    compositeCanvas.width = beforeCanvas.width;
-    compositeCanvas.height = beforeCanvas.height;
+    compositeCanvas.width = docWidth;
+    compositeCanvas.height = docHeight;
 
     compositeCtx.fillStyle = '#FFFFFF';
     compositeCtx.fillRect(0, 0, compositeCanvas.width, compositeCanvas.height);
@@ -2787,11 +3001,12 @@ function createCompositeImageBlob(): Promise<Blob> {
       );
     }
     
-    // Draw all visible layers in order
-    layers.forEach(layer => {
-      if (layer.isVisible) {
-        compositeCtx.drawImage(layer.canvas, 0, 0);
-      }
+    // Draw all visible layers from back to front. Shapes are drawn on this copy only,
+    // so they stay editable on the canvas after generating.
+    [...layers].reverse().forEach((layer) => {
+      if (!layer.isVisible) return;
+      compositeCtx.drawImage(layer.canvas, 0, 0);
+      shapes.filter((s) => s.layerId === layer.id).forEach((s) => drawShape(compositeCtx, s));
     });
 
     compositeCanvas.toBlob((blob) => {
@@ -3004,10 +3219,11 @@ function handleTogglePrompt() {
  * Main function to generate the image using the Gemini API.
  */
 async function generateImage() {
-  if (!beforeCanvas || !ctx) return;
+  if (!beforeCanvas || !ctx || isGenerating) return;
   const prompt = promptInput.value.trim();
   if (!prompt) {
-    setError('Please enter a prompt.');
+    showToast('Describe the image you want first.');
+    promptInput.focus();
     return;
   }
 
@@ -3020,9 +3236,9 @@ async function generateImage() {
     const compositeBlob = await createCompositeImageBlob();
     const base64Image = await blobToBase64(compositeBlob);
 
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY as string });
+    const ai = getAiClient();
     const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash-image',
+      model: IMAGE_MODEL,
       contents: {
         parts: [
           {
@@ -3039,10 +3255,11 @@ async function generateImage() {
       },
     });
 
-    const firstPart = response.candidates?.[0]?.content?.parts?.[0];
-    if (firstPart && firstPart.inlineData) {
-      const base64Result = firstPart.inlineData.data;
-      const imageUrl = `data:image/png;base64,${base64Result}`;
+    // The answer can start with text, so look for the image instead of taking the first part
+    const parts = response.candidates?.[0]?.content?.parts ?? [];
+    const image = parts.find((part) => part.inlineData?.data)?.inlineData;
+    if (image) {
+      const imageUrl = `data:${image.mimeType || 'image/png'};base64,${image.data}`;
 
       originalImageUrl = imageUrl;
       imageUrlWithPrompt = await addTextToImage(imageUrl, prompt);
@@ -3066,15 +3283,11 @@ async function generateImage() {
       // Add to history
       addImageToHistory(imageUrlWithPrompt, originalImageUrl, prompt);
     } else {
-      throw new Error('No image data found in the API response.');
+      throw new Error('Gemini sent no image back. Try describing it differently.');
     }
   } catch (error: unknown) {
     console.error('Error generating image:', error);
-    const message =
-      error instanceof Error
-        ? error.message
-        : 'An unknown error occurred during image generation.';
-    setError(`Generation Failed: ${message}`);
+    setError(`The image could not be generated. ${getErrorText(error)}`);
   } finally {
     setLoading(false);
   }
@@ -3085,7 +3298,7 @@ async function generateImage() {
  */
 function downloadSketchImage() {
   if (!lastCompositeImageUrl) {
-    setError('No sketch image available to download.');
+    showToast('There is no sketch to download.');
     return;
   }
   const a = document.createElement('a');
@@ -3114,7 +3327,7 @@ function handleDownloadImage() {
     a.click();
     document.body.removeChild(a);
   } else {
-    setError('No image available to download.');
+    showToast('There is no image to download.');
   }
 }
 
@@ -3148,7 +3361,7 @@ async function startCamera() {
           errorMessage = 'Camera access was denied. Please check your browser settings.';
         }
       }
-      setError(errorMessage);
+      showToast(errorMessage);
       return; // Exit the function if no camera stream is available
     }
   }
@@ -3201,21 +3414,42 @@ function captureImage() {
 }
 
 /**
- * Resizes all canvases (main, grid, perspective, and all layer canvases).
- * @param width The new width.
- * @param height The new height.
+ * Sets the size of the drawing and of every layer. Existing pixels are kept.
  */
-function resizeAllCanvases(width: number, height: number) {
-  [beforeCanvas, gridCanvas, perspectiveCanvas].forEach(c => {
-    c.width = width;
-    c.height = height;
-  });
-  layers.forEach(layer => {
+function setDocumentSize(width: number, height: number) {
+  width = Math.max(1, Math.round(width));
+  height = Math.max(1, Math.round(height));
+  if (width === docWidth && height === docHeight) return;
+  docWidth = width;
+  docHeight = height;
+  layers.forEach((layer) => {
     const imageData = layer.ctx.getImageData(0, 0, layer.canvas.width, layer.canvas.height);
-    layer.canvas.width = width;
+    layer.canvas.width = width; // Setting the width also empties the canvas
     layer.canvas.height = height;
     layer.ctx.putImageData(imageData, 0, 0);
   });
+}
+
+/** Matches the visible canvases to the space they have on screen. */
+function syncViewSize() {
+  const width = beforeImageContainer.clientWidth;
+  const height = beforeImageContainer.clientHeight;
+  if (!width || !height) return; // The Sketch tab is hidden
+  [beforeCanvas, gridCanvas, perspectiveCanvas].forEach((c) => {
+    c.width = width;
+    c.height = height;
+  });
+  // Without a background image, a bigger window gives more room to draw.
+  // A smaller window never shrinks the drawing, because that would cut it off.
+  if (backgroundImageDisplay.classList.contains('hidden')) {
+    if (hasWork()) {
+      setDocumentSize(Math.max(docWidth, width), Math.max(docHeight, height));
+    } else {
+      setDocumentSize(width, height);
+    }
+  }
+  if (isViewFitted) fitView();
+  redrawAll();
 }
 
 /**
@@ -3365,6 +3599,11 @@ function init() {
     addLayerBtn = getElement('add-layer-btn');
     deleteLayerBtn = getElement('delete-layer-btn');
     layersToggleBtn = getElement('layers-toggle-btn');
+    toast = getElement('toast');
+    outputPlaceholder = getElement('output-placeholder');
+    confirmModal = getElement('confirm-modal');
+    confirmYesBtn = getElement('confirm-yes-btn');
+    confirmNoBtn = getElement('confirm-no-btn');
 
 
     // --- Canvas Setup ---
@@ -3379,27 +3618,12 @@ function init() {
 
     // Set canvas size using ResizeObserver to avoid race conditions with DOM layout.
     // This ensures the canvas has a non-zero size before we try to get its image data.
-    const resizeObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const { width, height } = entry.contentRect;
-
-        // A non-zero size is required for canvas operations.
-        if (width > 0 && height > 0) {
-          // Check if a background image is setting the canvas dimensions.
-          const hasBackgroundImage =
-            !backgroundImageDisplay.classList.contains('hidden');
-
-          if (!hasBackgroundImage) {
-            resizeAllCanvases(width, height);
-            redrawAll();
-          }
-
-          if (!isInitialized) {
-            addNewLayer('Layer 1');
-            saveHistoryState();
-            isInitialized = true;
-          }
-        }
+    const resizeObserver = new ResizeObserver(() => {
+      syncViewSize();
+      if (!isInitialized && docWidth > 0) {
+        addNewLayer('Layer 1');
+        saveHistoryState();
+        isInitialized = true;
       }
     });
     resizeObserver.observe(beforeImageContainer);
@@ -3495,11 +3719,18 @@ function init() {
 
 
     // Dropdown Toggles
-    activeDrawingToolBtn.addEventListener('click', () =>
-      drawingToolOptions.classList.toggle('hidden'),
-    );
-     activeShapeToolBtn.addEventListener('click', () =>
-      shapeToolOptions.classList.toggle('hidden'),
+    // A click picks the tool that the button shows, and opens the menu to change it
+    activeDrawingToolBtn.addEventListener('click', () => {
+      selectTool(lastDrawingTool);
+      drawingToolOptions.classList.toggle('hidden');
+    });
+    activeShapeToolBtn.addEventListener('click', () => {
+      selectTool(lastShapeTool);
+      shapeToolOptions.classList.toggle('hidden');
+    });
+    // Close the menu once a tool is chosen from it
+    [drawingToolOptions, shapeToolOptions].forEach((menu) =>
+      menu.addEventListener('click', () => menu.classList.add('hidden')),
     );
     snapToggleBtn.addEventListener('click', () =>
       snapOptions.classList.toggle('hidden'),
@@ -3510,6 +3741,11 @@ function init() {
 
 
     document.addEventListener('click', (e) => {
+      // composedPath still works when the clicked item was removed by its own click
+      if (!e.composedPath().includes(savedPromptsPanel) && !savedPromptsToggle.contains(e.target as Node)) {
+        savedPromptsPanel.classList.add('closed');
+        savedPromptsToggle.classList.remove('active');
+      }
       if (
         !drawingToolGroup.contains(e.target as Node) &&
         !drawingToolOptions.classList.contains('hidden')
@@ -3547,7 +3783,6 @@ function init() {
         const shape = shapes.find((s) => s.id === selectedShapeId);
         if (shape) {
           shape.strokeWidth = parseFloat(value);
-          saveHistoryState();
           redrawAll();
         }
       }
@@ -3562,54 +3797,67 @@ function init() {
         const shape = shapes.find((s) => s.id === selectedShapeId);
         if (shape) {
             shape.strokeColor = colorPicker.value;
-            saveHistoryState();
             redrawAll();
         }
       }
     });
 
+    // Dragging a slider or colour fires many "input" events but one "change" at the end.
+    // Saving on "change" makes one undo step instead of filling the undo list.
+    [brushSizeSlider, colorPicker, fillColorPicker, gradientColor1Picker, gradientColor2Picker].forEach(
+      (control) =>
+        control.addEventListener('change', () => {
+          if (selectedShapeId !== null) saveHistoryState();
+        }),
+    );
+
     // Fill controls
-    const updateSelectedShapeFill = (props: Partial<Shape>) => {
+    const updateSelectedShapeFill = (props: Partial<Shape>, save = true) => {
       const selectedShape = shapes.find(s => s.id === selectedShapeId);
       if (selectedShape) {
           Object.assign(selectedShape, props);
-          saveHistoryState();
+          if (save) saveHistoryState();
           redrawAll();
       }
       updateToolOptions();
     };
 
     fillToggleBtn.addEventListener('click', () => {
-      isFillEnabled = !isFillEnabled;
+      // Flip what the button shows: the selected shape's fill, or the default for new shapes
+      const selectedShape = shapes.find((s) => s.id === selectedShapeId);
+      isFillEnabled = !(selectedShape ? selectedShape.isFilled : isFillEnabled);
       updateSelectedShapeFill({ isFilled: isFillEnabled });
     });
     
     solidColorFillBtn.addEventListener('click', () => {
         fillType = 'solid';
-        updateSelectedShapeFill({ fillType: 'solid' });
+        isFillEnabled = true; // Choosing a fill type should show a fill
+        updateSelectedShapeFill({ fillType: 'solid', isFilled: true });
     });
 
     linearGradientBtn.addEventListener('click', () => {
         fillType = 'linear';
-        updateSelectedShapeFill({ fillType: 'linear' });
+        isFillEnabled = true; // Choosing a fill type should show a fill
+        updateSelectedShapeFill({ fillType: 'linear', isFilled: true });
     });
 
     radialGradientBtn.addEventListener('click', () => {
         fillType = 'radial';
-        updateSelectedShapeFill({ fillType: 'radial' });
+        isFillEnabled = true; // Choosing a fill type should show a fill
+        updateSelectedShapeFill({ fillType: 'radial', isFilled: true });
     });
 
     gradientColor1Picker.addEventListener('input', () => {
       gradientColor1 = gradientColor1Picker.value;
       gradientColor1Preview.style.setProperty('--gradient-color-1', gradientColor1);
-      updateSelectedShapeFill({ gradientColor1: gradientColor1 });
+      updateSelectedShapeFill({ gradientColor1: gradientColor1 }, false);
     });
     gradientColor1Preview.style.setProperty('--gradient-color-1', gradientColor1Picker.value);
 
     gradientColor2Picker.addEventListener('input', () => {
         gradientColor2 = gradientColor2Picker.value;
         gradientColor2Preview.style.setProperty('--gradient-color-2', gradientColor2);
-        updateSelectedShapeFill({ gradientColor2: gradientColor2 });
+        updateSelectedShapeFill({ gradientColor2: gradientColor2 }, false);
     });
     gradientColor2Preview.style.setProperty('--gradient-color-2', gradientColor2Picker.value);
 
@@ -3651,7 +3899,7 @@ function init() {
         updateSelectedShapeFill({
           fillColor: fillColorPicker.value,
           fillType: 'solid'
-        });
+        }, false);
     });
     
     // Text controls
@@ -3664,7 +3912,6 @@ function init() {
             redrawAll();
         }
     };
-    textColorLabel.addEventListener('click', () => colorPicker.click());
     fontFamilySelect.addEventListener('change', () => updateSelectedTextShape({ fontFamily: fontFamilySelect.value }));
     fontSizeInput.addEventListener('input', () => updateSelectedTextShape({ fontSize: parseInt(fontSizeInput.value, 10) || 16 }));
     fontWeightBtn.addEventListener('click', () => {
@@ -3697,13 +3944,11 @@ function init() {
 
     solidLineBtn.addEventListener('click', () => {
       lineStyle = 'solid';
-      solidLineBtn.classList.add('active');
-      hiddenLineBtn.classList.remove('active');
+      updateSelectedShapeFill({ lineStyle }); // Also refreshes the buttons
     });
     hiddenLineBtn.addEventListener('click', () => {
       lineStyle = 'hidden';
-      hiddenLineBtn.classList.add('active');
-      solidLineBtn.classList.remove('active');
+      updateSelectedShapeFill({ lineStyle });
     });
 
     // Tabs
@@ -3730,6 +3975,8 @@ function init() {
     const zoomAtPoint = (newScale: number, pointX: number, pointY: number) => {
       const clampedScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, newScale));
       if (clampedScale === scale) return;
+      hideTextEditor(); // The text box does not move with the zoom
+      isViewFitted = false;
 
       const worldXBefore = (pointX - offsetX) / scale;
       const worldYBefore = (pointY - offsetY) / scale;
@@ -3778,14 +4025,26 @@ function init() {
 
       const activeElement = document.activeElement;
       const isTyping =
-        activeElement &&
-        (activeElement.tagName === 'INPUT' ||
-          activeElement.tagName === 'TEXTAREA' ||
-          (activeElement as HTMLElement).isContentEditable) &&
-          activeElement !== textEditor; // Exclude our on-canvas editor
+        activeElement instanceof HTMLTextAreaElement ||
+        activeElement instanceof HTMLSelectElement ||
+        // Sliders and colour pickers are inputs too, but nobody types in them
+        (activeElement instanceof HTMLInputElement &&
+          !['range', 'color', 'file'].includes(activeElement.type)) ||
+        (activeElement instanceof HTMLElement && activeElement.isContentEditable);
+
+      if (e.key === 'Escape') {
+        if (!confirmModal.classList.contains('hidden')) confirmNoBtn.click();
+        if (!cameraModal.classList.contains('hidden')) closeCamera();
+      }
+      // While a dialog is open, shortcuts must not change the drawing behind it
+      if (document.querySelector('.modal-overlay:not(.hidden)')) return;
+
+      // Space presses a button that was reached with the Tab key, so leave that alone
+      const isOnButton =
+        activeElement instanceof HTMLButtonElement && activeElement.matches(':focus-visible');
 
       // Handle Spacebar for panning (should not work when typing)
-      if (e.code === 'Space' && !isSpacebarDown && !isTyping && !textEditor) {
+      if (e.code === 'Space' && !isSpacebarDown && !isTyping && !isOnButton) {
         isSpacebarDown = true;
         e.preventDefault();
         beforeCanvas.style.cursor = 'grab';
@@ -3849,7 +4108,7 @@ function init() {
       }
 
       // --- Shortcuts that should NOT work when typing ---
-      if (isTyping || textEditor) {
+      if (isTyping) {
         return;
       }
       
@@ -3926,7 +4185,8 @@ function init() {
     savePromptBtn.addEventListener('click', handleSaveCurrentPrompt);
     downloadPromptsBtn.addEventListener('click', handleDownloadPrompts);
     savedPromptsToggle.addEventListener('click', () => {
-      savedPromptsPanel.classList.toggle('closed');
+      const isClosed = savedPromptsPanel.classList.toggle('closed');
+      savedPromptsToggle.classList.toggle('active', !isClosed);
     });
     // Add event listener to the list for delegation
     savedPromptsList.addEventListener('click', (e) => {
@@ -3942,6 +4202,7 @@ function init() {
       if (useBtn) {
         promptInput.value = promptText;
         savedPromptsPanel.classList.add('closed');
+        savedPromptsToggle.classList.remove('active');
       } else if (deleteBtn) {
         savedPrompts = savedPrompts.filter((p) => p !== promptText);
         savePromptsToStorage();
@@ -3951,16 +4212,19 @@ function init() {
 
     // Prompt Ideation Panel
     togglePromptPanelBtn.addEventListener('click', () => {
-      document.body.classList.toggle('prompt-panel-open');
-      mainContainer.classList.toggle('prompt-panel-visible');
+      const isOpen = document.body.classList.toggle('prompt-panel-open');
+      mainContainer.classList.toggle('prompt-panel-visible', isOpen);
+      togglePromptPanelBtn.classList.toggle('active', isOpen);
     });
     closePromptPanelBtn.addEventListener('click', () => {
       document.body.classList.remove('prompt-panel-open');
       mainContainer.classList.remove('prompt-panel-visible');
+      togglePromptPanelBtn.classList.remove('active');
     });
     sidebarBackdrop.addEventListener('click', () => {
       document.body.classList.remove('prompt-panel-open');
       mainContainer.classList.remove('prompt-panel-visible');
+      togglePromptPanelBtn.classList.remove('active');
     });
 
     generateVariationsBtn.addEventListener('click', generatePromptVariations);
@@ -4004,6 +4268,8 @@ function init() {
         lastCompositeImageUrl = null; // No sketch to download from history
 
         removeComparisonSlider();
+        outputPlaceholder.classList.add('hidden');
+        errorMessage.classList.add('hidden');
         afterImage.src = entry.dataUrl; // Show with prompt first
         afterImage.classList.remove('hidden');
 
@@ -4025,10 +4291,17 @@ function init() {
 
     // Save History Modal
     saveAllBtn.addEventListener('click', async () => {
-      await downloadHistory();
-      saveHistoryModal.classList.add('hidden');
+      try {
+        await downloadHistory();
+        saveHistoryModal.classList.add('hidden');
+      } catch (err) {
+        console.error('Could not save the images:', err);
+        showToast('The images could not be saved. Please try again.');
+      }
     });
     dismissModalBtn.addEventListener('click', () => {
+      imageHistory.length = MAX_HISTORY_IMAGES; // Drops the oldest image
+      renderImageHistory();
       saveHistoryModal.classList.add('hidden');
     });
     
@@ -4045,6 +4318,7 @@ function init() {
     captureBtn.addEventListener('click', captureImage);
 
     // Initial State Setup
+    if (window.innerWidth <= 768) layersToggleBtn.click(); // Leave room for the canvas on phones
     loadPromptsFromStorage();
     renderSavedPrompts();
     selectTool('sketch');
@@ -4073,18 +4347,25 @@ function init() {
 /** Hides and cleans up the on-canvas text editor. */
 function hideTextEditor() {
   if (!textEditor) return;
-
-  const shape = shapes.find(s => s.id === selectedShapeId);
-  if (shape && shape.type === 'text') {
-    const newText = textEditor.value;
-    if (shape.text !== newText) {
-        shape.text = newText;
-        saveHistoryState();
-    }
-  }
-
-  textEditor.remove();
+  // Clear the variable first: removing the box fires "blur", which calls this again
+  const editor = textEditor;
   textEditor = null;
+
+  const shape = shapes.find((s) => s.id === editingShapeId);
+  editingShapeId = null;
+  const newText = editor.value;
+  editor.remove();
+
+  if (shape && newText.trim() === '') {
+    // Empty text would be an invisible shape that nobody can find again
+    shapes = shapes.filter((s) => s !== shape);
+    if (selectedShapeId === shape.id) selectedShapeId = null;
+    updateToolOptions();
+    saveHistoryState();
+  } else if (shape && shape.text !== newText) {
+    shape.text = newText;
+    saveHistoryState();
+  }
   redrawAll(); // Redraw to show the text rendered on the canvas
 }
 
@@ -4092,6 +4373,7 @@ function hideTextEditor() {
 function showTextEditor(shape: Shape) {
   if (shape.type !== 'text' || activeLayerId !== shape.layerId) return;
   hideTextEditor(); // Ensure no other editor is open
+  editingShapeId = shape.id;
 
   const [topLeft] = shape.points;
   
@@ -4109,11 +4391,11 @@ function showTextEditor(shape: Shape) {
     textEditor.style.position = 'absolute';
     textEditor.style.left = `${viewX}px`;
     textEditor.style.top = `${viewY}px`;
-    textEditor.style.border = '1px dashed #0078ff';
+    textEditor.style.outline = '1px dashed #0078ff'; // Takes no space, so the text does not shift
+    textEditor.style.border = 'none';
     textEditor.style.background = 'rgba(255, 255, 255, 0.9)';
     textEditor.style.padding = '0';
     textEditor.style.margin = '0';
-    textEditor.style.outline = 'none';
     textEditor.style.resize = 'none';
     textEditor.style.overflow = 'hidden';
     textEditor.style.whiteSpace = 'pre'; // Respect newlines
@@ -4127,29 +4409,23 @@ function showTextEditor(shape: Shape) {
     textEditor.style.textAlign = shape.textAlign || 'left';
     textEditor.style.color = shape.strokeColor;
     
-    // Auto-resize
-    textEditor.style.height = 'auto';
-    textEditor.style.width = 'auto'; // Let it grow initially
-    if (tempCtx) {
-        tempCtx.font = textEditor.style.font;
-        const metrics = tempCtx.measureText(shape.text || '');
-        textEditor.style.width = `${metrics.width * scale + 20}px`;
-    }
+    // Grow the box with the text. Centred and right-aligned text grows from its anchor point.
+    textEditor.style.width = '0';
+    textEditor.style.height = '0';
+    const width = textEditor.scrollWidth + 8;
+    const shift = { left: 0, center: width / 2, right: width }[shape.textAlign || 'left'];
+    textEditor.style.left = `${viewX - shift}px`;
+    textEditor.style.width = `${width}px`;
     textEditor.style.height = `${textEditor.scrollHeight}px`;
   };
 
-  applyStyle();
-
-  textEditor.addEventListener('input', () => {
-    if (!textEditor) return;
-    // Auto-resize textarea
-    textEditor.style.height = 'auto';
-    textEditor.style.height = `${textEditor.scrollHeight}px`;
-  });
-
-  textEditor.addEventListener('blur', hideTextEditor);
-
   beforeImageContainer.appendChild(textEditor);
+  applyStyle();
+  textEditor.addEventListener('input', applyStyle);
+  textEditor.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') hideTextEditor();
+  });
+  textEditor.addEventListener('blur', hideTextEditor);
   textEditor.focus();
   textEditor.select();
 
@@ -4186,9 +4462,9 @@ function handleDoubleClick(e: MouseEvent) {
  */
 function createLayer(name: string, id?: number): Layer {
   const canvas = document.createElement('canvas');
-  canvas.width = beforeCanvas.width;
-  canvas.height = beforeCanvas.height;
-  const ctx = canvas.getContext('2d')!;
+  canvas.width = docWidth;
+  canvas.height = docHeight;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!; // Undo reads the pixels often
   return { id: id ?? nextLayerId++, name, isVisible: true, canvas, ctx };
 }
 
@@ -4215,6 +4491,8 @@ function deleteActiveLayer() {
   layers.splice(layerIndex, 1);
   // Remove shapes on that layer
   shapes = shapes.filter(s => s.layerId !== activeLayerId);
+  if (!shapes.some((s) => s.id === selectedShapeId)) selectedShapeId = null;
+  updateToolOptions();
 
   // Select the layer below, or the new top layer
   const newLayerToSelect = layers[layerIndex] || layers[layers.length - 1];
@@ -4231,7 +4509,30 @@ function deleteActiveLayer() {
 function selectLayer(id: number | null) {
   activeLayerId = id;
   renderLayersPanel();
-  deleteLayerBtn.disabled = layers.length <= 1;
+}
+
+/** Paints a small preview of a layer, keeping its proportions. */
+function drawLayerThumbnail(layer: Layer, thumbnail: HTMLCanvasElement) {
+  const thumbCtx = thumbnail.getContext('2d')!;
+  const fit = Math.min(thumbnail.width / docWidth, thumbnail.height / docHeight);
+  thumbCtx.setTransform(1, 0, 0, 1, 0, 0);
+  thumbCtx.fillStyle = 'white';
+  thumbCtx.fillRect(0, 0, thumbnail.width, thumbnail.height);
+  thumbCtx.setTransform(
+    fit, 0, 0, fit,
+    (thumbnail.width - docWidth * fit) / 2,
+    (thumbnail.height - docHeight * fit) / 2,
+  );
+  thumbCtx.drawImage(layer.canvas, 0, 0);
+  shapes.filter((s) => s.layerId === layer.id).forEach((s) => drawShape(thumbCtx, s));
+}
+
+/** Refreshes the previews after the drawing changes. */
+function updateLayerThumbnails() {
+  layersList.querySelectorAll<HTMLElement>('.layer-item').forEach((item) => {
+    const layer = layers.find((l) => l.id === Number(item.dataset.layerId));
+    if (layer) drawLayerThumbnail(layer, item.querySelector('canvas')!);
+  });
 }
 
 /**
@@ -4239,6 +4540,7 @@ function selectLayer(id: number | null) {
  */
 function renderLayersPanel() {
   layersList.innerHTML = '';
+  deleteLayerBtn.disabled = layers.length <= 1;
   // Render from top to bottom, which is the current `layers` array order
   layers.forEach(layer => {
     const li = document.createElement('li');
@@ -4254,18 +4556,16 @@ function renderLayersPanel() {
 
     const thumbnail = document.createElement('canvas');
     thumbnail.className = 'layer-thumbnail';
-    thumbnail.width = 40;
-    thumbnail.height = 40;
-    const thumbCtx = thumbnail.getContext('2d')!;
-    thumbCtx.fillStyle = 'white';
-    thumbCtx.fillRect(0,0,40,40);
-    thumbCtx.drawImage(layer.canvas, 0, 0, 40, 40);
+    thumbnail.width = 80; // Twice the size shown, so it stays sharp
+    thumbnail.height = 80;
+    drawLayerThumbnail(layer, thumbnail);
 
     const nameSpan = document.createElement('span');
     nameSpan.className = 'layer-name';
     nameSpan.textContent = layer.name;
     nameSpan.contentEditable = "false";
     
+    nameSpan.title = 'Double-click to rename';
     nameSpan.addEventListener('dblclick', () => {
         nameSpan.contentEditable = "true";
         nameSpan.focus();
@@ -4273,7 +4573,10 @@ function renderLayersPanel() {
     });
     nameSpan.addEventListener('blur', () => {
         nameSpan.contentEditable = "false";
-        layer.name = nameSpan.textContent || 'Untitled';
+        const newName = nameSpan.textContent?.trim() || 'Untitled';
+        nameSpan.textContent = newName;
+        if (newName === layer.name) return;
+        layer.name = newName;
         saveHistoryState();
     });
     nameSpan.addEventListener('keydown', (e) => {
@@ -4318,8 +4621,12 @@ function setupLayerEventListeners() {
                 renderLayersPanel();
                 saveHistoryState();
             }
-        } else {
+        } else if (layerId !== activeLayerId) {
+            // Rebuilding the list on every click used to break double-click to rename
+            selectedShapeId = null;
             selectLayer(layerId);
+            updateToolOptions();
+            redrawAll();
         }
     });
     
@@ -4334,7 +4641,7 @@ function setupLayerEventListeners() {
         if (draggedItem) {
             draggedItem.classList.remove('dragging');
             draggedItem = null;
-            saveHistoryState();
+            renderLayersPanel(); // Puts the list back if it was dropped outside
             redrawAll();
         }
     });
@@ -4366,7 +4673,9 @@ function setupLayerEventListeners() {
                 newLayers.push(layer);
             }
         });
+        const hasMoved = newLayers.some((l, i) => l !== layers[i]);
         layers = newLayers;
+        if (hasMoved) saveHistoryState();
     });
 
     function getDragAfterElement(container: HTMLElement, y: number): HTMLElement | null {
@@ -4406,7 +4715,7 @@ function createTextObject(pos: Point) {
         gradientColor2: '#000000',
         patternName: null,
         fontFamily: fontFamilySelect.value,
-        fontSize: parseInt(fontSizeInput.value, 10),
+        fontSize: parseInt(fontSizeInput.value, 10) || 16,
         fontWeight: fontWeightBtn.classList.contains('active') ? 'bold' : 'normal',
         fontStyle: fontStyleBtn.classList.contains('active') ? 'italic' : 'normal',
         textAlign: alignLeftBtn.classList.contains('active') ? 'left' : 
@@ -4424,6 +4733,7 @@ function createTextObject(pos: Point) {
  * Handles the main initialization of the application after the DOM is loaded.
  */
 document.addEventListener('DOMContentLoaded', () => {
+  applyBrand();
   init();
   setupLayerEventListeners();
 });

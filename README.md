@@ -1,20 +1,32 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
-</div>
+# AI Visualiser
 
-# Run and deploy your AI Studio app
+Draw a sketch or import an image, describe what you want, and Gemini turns it into a realistic picture.
 
-This contains everything you need to run your app locally.
+## Run it on your computer
 
-View your app in AI Studio: https://ai.studio/apps/drive/1NZEeh1k3xIULmbDw8E1e71hC2cpcPxI7
+You need [Node.js](https://nodejs.org).
 
-## Run Locally
+1. Install the packages: `npm install`
+2. Create a file named `.env.local` with your Gemini API key: `GEMINI_API_KEY=your-key`
+3. Start the app: `npm run dev`, then open http://localhost:3000
 
-**Prerequisites:**  Node.js
+Drawing works without a key. Generating images and ideas needs one.
 
+## Change the brand
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+Edit `brand.ts`. It holds the name, logo, colours and font for the whole page.
+Put your logo in a folder named `public` and set `logo: '/logo.svg'`.
+
+## Which file does what
+
+| File | What it does |
+| --- | --- |
+| `brand.ts` | Name, logo, colours, font |
+| `index.html` | The buttons and panels on the page |
+| `index.css` | How they look |
+| `index.tsx` | What they do. The Gemini model names are at the top |
+
+## Before you put it online
+
+`npm run build` copies your Gemini key into the page, where any visitor can read it and spend your quota.
+Before you publish, move the Gemini calls to a small server that keeps the key private.

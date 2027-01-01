@@ -1,22 +1,39 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <meta charset="UTF-M" />
+    <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>AI Visualiser</title>
-    <link rel="stylesheet" href="index.css" />
-    <script type="importmap">
-      {
-        "imports": {
-          "@google/genai": "https://esm.run/@google/genai"
-        }
-      }
-    </script>
-  <link rel="stylesheet" href="/index.css">
-</head>
+  </head>
   <body>
     <div class="app-container">
       <div id="sidebar-backdrop"></div>
+      <!-- Header: brand, main tabs and file actions. Name and logo come from brand.ts -->
+      <header id="app-header">
+        <div class="brand">
+          <img id="brand-logo" class="hidden" alt="" />
+          <h1 id="brand-name">AI Visualiser</h1>
+        </div>
+        <div class="tab-buttons">
+          <button id="sketch-tab-btn" class="tab-btn active" title="Draw and edit your sketch">
+            <i class="fa-solid fa-pen-to-square"></i> <span>Sketch</span>
+          </button>
+          <button id="generated-tab-btn" class="tab-btn" title="See the generated image">
+            <i class="fa-solid fa-wand-magic-sparkles"></i> <span>Result</span>
+          </button>
+        </div>
+        <div class="header-actions">
+          <button id="import-btn" class="btn-secondary" title="Import an image or a saved session (Ctrl+O)">
+            <i class="fa-solid fa-upload"></i> <span>Import</span>
+          </button>
+          <button id="camera-btn" class="btn-secondary" title="Take a photo of a sketch">
+            <i class="fa-solid fa-camera"></i> <span>Camera</span>
+          </button>
+          <button id="save-session-btn" class="btn-secondary" title="Save your work as a file (Ctrl+S)">
+            <i class="fa-solid fa-download"></i> <span>Save</span>
+          </button>
+        </div>
+      </header>
       <!-- Left Vertical Toolbar for Core Tools -->
       <div id="left-toolbar">
         <div class="tool-group">
@@ -97,7 +114,7 @@
         </div>
         <div class="tool-group-separator"></div>
         <div class="tool-group">
-           <button id="pan-tool-btn" class="tool-btn" title="Pan (Spacebar)">
+           <button id="pan-tool-btn" class="tool-btn" title="Pan (H, or hold Space)">
               <i class="fa-solid fa-hand"></i>
             </button>
         </div>
@@ -109,23 +126,6 @@
         <div id="top-toolbar">
           <div class="toolbar-section">
              <div class="tool-group">
-              <button
-                id="save-session-btn"
-                class="btn-secondary"
-                title="Export Session (Ctrl+S)"
-              >
-                <i class="fa-solid fa-download"></i>
-              </button>
-              <button
-                id="import-btn"
-                class="btn-secondary"
-                title="Import Image or Session (Ctrl+O)"
-              >
-                <i class="fa-solid fa-upload"></i>
-              </button>
-              <button id="camera-btn" class="btn-secondary" title="Use Camera">
-                <i class="fa-solid fa-camera"></i>
-              </button>
                <button
                 id="clear-sketch-btn"
                 class="btn-secondary"
@@ -162,13 +162,15 @@
           </div>
           <div class="toolbar-section" id="contextual-options-container">
              <!-- CONTEXTUAL TOOL OPTIONS START -->
+            <!-- Shared by the brush and the text tool, so it sits outside both groups -->
+            <input type="color" id="color-picker" class="visually-hidden" value="#000000" aria-label="Colour" tabindex="-1" />
             <div id="brush-options" class="tool-option-group hidden">
               <label for="color-picker" id="color-picker-label" class="tool-btn" title="Stroke Color">
                 <i class="fa-solid fa-eye-dropper"></i>
               </label>
-              <input type="color" id="color-picker" class="hidden" value="#000000" />
+              
               <div class="tool-group-separator"></div>
-              <label>Size</label>
+              <label for="brush-size">Size</label>
               <div class="slider-container">
                 <input
                   type="range"
@@ -178,41 +180,41 @@
                   value="5"
                   title="Stroke Size"
                 />
-                <label id="brush-size-label">5</label>
+                <span id="brush-size-label">5</span>
               </div>
             </div>
             <div id="line-style-options" class="tool-option-group hidden">
                <div class="tool-group-separator"></div>
-              <label>Style</label>
+              <span class="option-label">Style</span>
               <div class="button-group">
                 <button
                   id="solid-line-btn"
                   class="tool-btn active"
-                  title="Solid Line"
+                  title="Solid line"
                 >
                   <i class="fa-solid fa-minus"></i>
                 </button>
-                <button id="hidden-line-btn" class="tool-btn" title="Hidden Line">
+                <button id="hidden-line-btn" class="tool-btn" title="Dashed (hidden) line">
                   <i class="fa-solid fa-ellipsis"></i>
                 </button>
               </div>
             </div>
             <div id="fill-options" class="tool-option-group hidden">
                <div class="tool-group-separator"></div>
-              <label>Fill</label>
+              <span class="option-label">Fill</span>
               <button id="fill-toggle-btn" class="tool-btn" title="Toggle Fill">
                 <i class="fa-solid fa-droplet-slash"></i>
               </button>
               <label for="fill-color-picker" class="tool-btn" id="solid-color-fill-btn" title="Solid Fill Color">
                 <span id="fill-color-preview"></span>
               </label>
-              <input type="color" id="fill-color-picker" value="#bb86fc" class="hidden"/>
+              <input type="color" id="fill-color-picker" value="#bb86fc" class="visually-hidden" aria-label="Fill colour" tabindex="-1" />
               <input type="file" id="pattern-upload-input" class="hidden" accept="image/*" />
               <button id="pattern-upload-btn" class="tool-btn" title="Upload Pattern">
                   <i class="fa-solid fa-upload"></i>
               </button>
               <button id="linear-gradient-btn" class="tool-btn" title="Linear Gradient">
-                <i class="fa-solid fa-gradient"></i>
+                <span class="gradient-icon"></span>
               </button>
               <button id="radial-gradient-btn" class="tool-btn" title="Radial Gradient">
                 <i class="fa-solid fa-bullseye"></i>
@@ -221,11 +223,11 @@
                   <label for="gradient-color-1" class="tool-btn" id="gradient-color-1-label" title="Gradient Start Color">
                       <span id="gradient-color-1-preview"></span>
                   </label>
-                  <input type="color" id="gradient-color-1" value="#FFFFFF" class="hidden"/>
+                  <input type="color" id="gradient-color-1" value="#FFFFFF" class="visually-hidden" aria-label="Gradient start colour" tabindex="-1" />
                   <label for="gradient-color-2" class="tool-btn" id="gradient-color-2-label" title="Gradient End Color">
                       <span id="gradient-color-2-preview"></span>
                   </label>
-                  <input type="color" id="gradient-color-2" value="#000000" class="hidden"/>
+                  <input type="color" id="gradient-color-2" value="#000000" class="visually-hidden" aria-label="Gradient end colour" tabindex="-1" />
               </div>
             </div>
             <div id="text-options" class="tool-option-group hidden">
@@ -336,19 +338,6 @@
             </div>
             <div class="tool-group-separator"></div>
             <div class="tool-group">
-               <div class="tab-buttons">
-                <button id="sketch-tab-btn" class="tab-btn active" title="Sketch">
-                  <i class="fa-solid fa-pen-to-square"></i>
-                </button>
-                <button
-                  id="generated-tab-btn"
-                  class="tab-btn"
-                  title="Generated Image"
-                >
-                  <i class="fa-solid fa-wand-magic-sparkles"></i>
-                </button>
-              </div>
-              <div class="tool-group-separator"></div>
               <button
                 id="layers-toggle-btn"
                 class="btn-secondary active"
@@ -419,8 +408,8 @@
                     <div id="before-image-placeholder">
                       <i class="fa-solid fa-image"></i>
                       <p>
-                        Drag & drop an image or session file here, click "Import",
-                        or use a sketch tool to start drawing.
+                        Drag & drop an image or session file here, click Import,
+                        or just start drawing.
                       </p>
                     </div>
                     <img
@@ -436,6 +425,10 @@
                 <!-- Generated Tab Content -->
                 <div id="generated-content" class="tab-pane">
                   <div class="image-container" id="output-container">
+                    <div id="output-placeholder" class="empty-state">
+                      <i class="fa-solid fa-wand-magic-sparkles"></i>
+                      <p>Describe the image below and click Generate. Your result appears here.</p>
+                    </div>
                     <div id="loader" class="hidden">
                       <div class="spinner"></div>
                       <p>Generating image...</p>
@@ -537,7 +530,7 @@
                 <h4>Prompt Used</h4>
               </div>
               <p id="prompt-display-text"></p>
-              <button id="reuse-prompt-btn" title="Reuse this prompt">
+              <button id="reuse-prompt-btn" class="btn-secondary" title="Reuse this prompt">
                 <i class="fa-solid fa-repeat"></i> Reuse
               </button>
             </div>
@@ -612,15 +605,30 @@
     <div id="save-history-modal" class="modal-overlay hidden">
       <div class="modal-content">
         <h3>Image History Full</h3>
-        <p>Your history has 5 images. Would you like to save them all?</p>
+        <p>The history keeps 5 images. Save all of them as a ZIP file and start a new list, or remove the oldest one?</p>
         <div class="modal-actions">
-          <button id="dismiss-modal-btn">Dismiss</button>
+          <button id="dismiss-modal-btn">Remove oldest</button>
           <button id="save-all-btn" class="btn-primary">
-            <i class="fa-solid fa-download"></i> Save All
+            <i class="fa-solid fa-download"></i> Save all
           </button>
         </div>
       </div>
     </div>
+
+    <!-- Yes/no question -->
+    <div id="confirm-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+      <div class="modal-content">
+        <h3 id="confirm-title"></h3>
+        <p id="confirm-text"></p>
+        <div class="modal-actions">
+          <button id="confirm-no-btn">Cancel</button>
+          <button id="confirm-yes-btn" class="btn-primary"></button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Short messages -->
+    <div id="toast" class="hidden" role="status"></div>
 
     <script type="module" src="/index.tsx"></script>
   </body>
